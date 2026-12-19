@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Cropper, type CropperRef } from "react-mobile-cropper"
 import { motion, AnimatePresence } from "motion/react"
 
@@ -36,6 +36,17 @@ const ASPECT_PRESETS: Array<{
 
 const MAX_PIXEL_GUARD = 50_000_000 // ~24 MP
 
+/** Stencil in rotated image coordinates, before encoding or rounding. */
+export interface CropRegion {
+  left: number
+  top: number
+  width: number
+  height: number
+  source: { width: number; height: number }
+  rotate: number
+  flip: { horizontal: boolean; vertical: boolean }
+}
+
 export interface CropDialogProps {
   open: boolean
   /** Crop edilecek dosya. Image MIME değilse modal hiç açılmaz (caller'da
@@ -47,6 +58,18 @@ export interface CropDialogProps {
   defaultAspect?: string
   /** Output JPEG quality 0-1 (default 0.92). PNG'ler için PNG korunur. */
   outputQuality?: number
+  /** When set, Apply hands off the region instead of encoding a File.
+   * Cancel and Use original still go through onClose. */
+  onApplyRegion?: (region: CropRegion) => void
+  /** Optional batch controls or save information in the lightbox toolbar. */
+  toolbarSlot?: ReactNode
+  hideOriginal?: boolean
+  /** Optional stacking order above app-level toasts and popovers. */
+  zIndex?: number
+  labels?: Partial<Record<
+    "cancel" | "title" | "done" | "busy" | "rotate" | "original" | "free" | "unavailable",
+    string
+  >>
 }
 
 export function CropDialog({
@@ -55,28 +78,42 @@ export function CropDialog({
   onClose,
   defaultAspect = "free",
   outputQuality = 0.92,
+  onApplyRegion,
+  toolbarSlot,
+  hideOriginal = false,
+  zIndex,
+  labels = {},
 }: CropDialogProps) {
   const [imageUrl, setImageUrl] = useState<string | null>(null)
   const [aspectId, setAspectId] = useState(defaultAspect)
   const [busy, setBusy] = useState(false)
-  const [tooLarge, setTooLarge] = useState(false)
+  const [unavailable, setUnavailable] = useState(false)
+  const [ready, setReady] = useState(false)
+  const lightboxRef = useRef<HTMLDivElement>(null)
   const cropperRef = useRef<CropperRef | null>(null)
 
   // Object URL lifecycle
   useEffect(() => {
     if (!open) return
+    setImageUrl(null)
     const url = URL.createObjectURL(file)
-    setImageUrl(url)
     setAspectId(defaultAspect)
-    setTooLarge(false)
+    setUnavailable(false)
+    setReady(false)
     const img = new Image()
     img.onload = () => {
-      if (img.naturalWidth * img.naturalHeight > MAX_PIXEL_GUARD) {
-        setTooLarge(true)
-      }
+      setUnavailable(img.naturalWidth * img.naturalHeight > MAX_PIXEL_GUARD)
+      setImageUrl(url)
+    }
+    img.onerror = () => {
+      setUnavailable(true)
+      setImageUrl(url)
     }
     img.src = url
-    return () => URL.revokeObjectURL(url)
+    return () => {
+      img.onload = img.onerror = null
+      URL.revokeObjectURL(url)
+    }
   }, [open, file, defaultAspect])
 
   const aspectRatio =
@@ -85,18 +122,29 @@ export function CropDialog({
   // Aspect preset değişirse stencil koordinatlarını yeni aspect'e snap'le
   useEffect(() => {
     const cropper = cropperRef.current
-    if (!cropper || aspectRatio === undefined) return
+    if (!cropper || !ready || aspectRatio === undefined) return
     const state = cropper.getState()
     const c = state?.coordinates
     if (!c) return
     const newWidth = c.width
     const newHeight = c.width / aspectRatio
     cropper.setCoordinates({ width: newWidth, height: newHeight })
-  }, [aspectRatio, aspectId])
+  }, [aspectRatio, aspectId, ready])
 
   const handleApply = useCallback(async () => {
     const cropper = cropperRef.current
-    if (!cropper) return
+    if (!cropper || !ready || unavailable) return
+    if (onApplyRegion) {
+      const state = cropper.getState()
+      if (!state?.coordinates) return
+      onApplyRegion({
+        ...state.coordinates,
+        source: { ...state.imageSize },
+        rotate: state.transforms.rotate,
+        flip: { ...state.transforms.flip },
+      })
+      return
+    }
     setBusy(true)
     try {
       const canvas = cropper.getCanvas({ imageSmoothingQuality: "high" })
@@ -126,7 +174,7 @@ export function CropDialog({
     } finally {
       setBusy(false)
     }
-  }, [file, onClose, outputQuality])
+  }, [file, onClose, outputQuality, onApplyRegion, ready, unavailable])
 
   const handleUseOriginal = useCallback(() => onClose(file), [file, onClose])
   const handleCancel = useCallback(() => onClose(null), [onClose])
@@ -134,29 +182,58 @@ export function CropDialog({
     cropperRef.current?.rotateImage(90)
   }, [])
 
+  useEffect(() => {
+    if (!open || !imageUrl) return
+    const previous = document.activeElement
+    const overflow = document.body.style.overflow
+    document.body.style.overflow = "hidden"
+    lightboxRef.current?.focus({ preventScroll: true })
+    return () => {
+      document.body.style.overflow = overflow
+      if (previous instanceof HTMLElement && previous.isConnected) {
+        previous.focus({ preventScroll: true })
+      }
+    }
+  }, [open, imageUrl])
+
   // ESC kapat, R rotate
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (
-        e.target instanceof HTMLElement &&
-        (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")
-      ) {
+      const root = lightboxRef.current
+      if (root && e.key === "Tab") {
+        const buttons = root.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), [href], [tabindex="0"]:not(:disabled)',
+        )
+        const first = buttons[0]
+        const last = buttons[buttons.length - 1]
+        if (!first || !last) return
+        const target = document.activeElement
+        if (!root.contains(target) || target === root || target === (e.shiftKey ? first : last)) {
+          e.preventDefault()
+          const next = e.shiftKey ? last : first
+          next.focus()
+        }
         return
       }
+      if (busy || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return
       if (e.key === "Escape") {
+        e.preventDefault()
         e.stopPropagation()
-        handleCancel()
+        if (!e.repeat) handleCancel()
         return
       }
+      if (e.target instanceof HTMLElement &&
+          e.target.closest('input, textarea, [contenteditable="true"]')) return
       if (e.key === "r" || e.key === "R") {
         e.preventDefault()
         handleRotate()
       }
     }
-    window.addEventListener("keydown", onKey)
-    return () => window.removeEventListener("keydown", onKey)
-  }, [open, handleCancel, handleRotate])
+    // Escape belongs to the editor before any underlying upload popover.
+    window.addEventListener("keydown", onKey, true)
+    return () => window.removeEventListener("keydown", onKey, true)
+  }, [open, busy, handleCancel, handleRotate])
 
   return (
     <AnimatePresence>
@@ -170,13 +247,19 @@ export function CropDialog({
           // Inline color — host app'in tema değişkenleri text-white
           // utility'sini override etse bile child icon/text bu rengi
           // inherit eder (rotate ikonu, chip metinleri vs).
-          style={{ color: "#ffffff" }}
-          className="fixed inset-0 z-[60] flex flex-col bg-black"
+          ref={lightboxRef}
+          tabIndex={-1}
+          role="dialog"
+          aria-modal="true"
+          aria-label={labels.title ?? "Crop"}
+          style={{ color: "#ffffff", zIndex }}
+          className="fixed inset-0 z-[60] flex flex-col overflow-hidden overscroll-none bg-black outline-none"
         >
           {/* Header — iOS Photos: Cancel sol / başlık orta / Done sağ */}
           <header
-            className="flex items-center justify-between gap-3 px-4 py-3"
+            className="grid shrink-0 grid-cols-[1fr_minmax(0,2fr)_1fr] items-center gap-1 px-2 py-3 sm:px-4"
             style={{
+              paddingTop: "max(env(safe-area-inset-top), 12px)",
               borderBottom: "1px solid rgba(255,255,255,0.08)",
               background: "rgba(0,0,0,0.4)",
               backdropFilter: "blur(8px)",
@@ -187,15 +270,15 @@ export function CropDialog({
               onClick={handleCancel}
               disabled={busy}
               style={{ color: "rgba(255,255,255,0.85)" }}
-              className="rounded-md px-3 py-1.5 text-sm transition-colors hover:bg-white/10 disabled:opacity-50"
+              className="justify-self-start rounded-full px-3 py-2 text-sm transition-colors hover:bg-white/10 disabled:opacity-50"
             >
-              Cancel
+              {labels.cancel ?? "Cancel"}
             </button>
             <div className="flex min-w-0 flex-col items-center text-center">
-              <span className="text-sm font-semibold">Crop</span>
+              <span className="max-w-full truncate text-sm font-semibold">{labels.title ?? "Crop"}</span>
               <span
                 style={{ color: "rgba(255,255,255,0.5)" }}
-                className="truncate max-w-xs text-[11px]"
+                className="w-full max-w-xs truncate text-[11px]"
               >
                 {file.name}
               </span>
@@ -203,28 +286,30 @@ export function CropDialog({
             <button
               type="button"
               onClick={handleApply}
-              disabled={busy || tooLarge}
+              disabled={busy || unavailable || !ready}
               style={{ backgroundColor: "#fff", color: "#0a0a0a" }}
-              className="rounded-md px-3 py-1.5 text-sm font-medium transition-opacity hover:opacity-90 disabled:opacity-50"
+              className="justify-self-end rounded-full px-4 py-2 text-sm font-medium transition-opacity hover:opacity-90 disabled:opacity-50"
             >
-              {busy ? "Cropping…" : "Done"}
+              {busy ? (labels.busy ?? "Cropping…") : (labels.done ?? "Done")}
             </button>
           </header>
 
           {/* Main: cropper full bleed */}
           <div className="relative flex-1 min-h-0 bg-black">
-            {tooLarge ? (
+            {unavailable ? (
               <div
                 style={{ color: "rgba(255,255,255,0.7)" }}
                 className="flex h-full w-full items-center justify-center p-6 text-center text-sm"
               >
-                Image too large to crop in browser. Upload as-is or resize
-                beforehand.
+                {labels.unavailable ?? "This image cannot be cropped in your browser."}
               </div>
             ) : (
               <Cropper
                 ref={cropperRef}
                 src={imageUrl}
+                onReady={() => setReady(true)}
+                onError={() => setUnavailable(true)}
+                checkOrientation={!onApplyRegion}
                 stencilProps={{
                   aspectRatio: aspectRatio,
                 }}
@@ -236,15 +321,16 @@ export function CropDialog({
           {/* Bottom toolbar — aspect chips (sol) + rotate (sağ).
               iOS Photos pattern. */}
           <footer
-            className="flex items-center gap-2 px-3 py-3"
+            className="flex shrink-0 flex-wrap items-center gap-2 px-3 py-3"
             style={{
+              paddingBottom: "max(env(safe-area-inset-bottom), 12px)",
               borderTop: "1px solid rgba(255,255,255,0.08)",
               background: "rgba(0,0,0,0.4)",
               backdropFilter: "blur(8px)",
             }}
           >
             <div
-              className="flex flex-1 items-center gap-1 overflow-x-auto"
+              className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
               style={{ scrollbarWidth: "none" }}
             >
               {ASPECT_PRESETS.map((p) => {
@@ -253,6 +339,8 @@ export function CropDialog({
                   <button
                     key={p.id}
                     type="button"
+                    aria-pressed={active}
+                    disabled={!ready || busy}
                     onClick={() => setAspectId(p.id)}
                     style={
                       active
@@ -264,7 +352,7 @@ export function CropDialog({
                       (active ? "font-medium" : "hover:bg-white/10")
                     }
                   >
-                    {p.label}
+                    {p.id === "free" ? (labels.free ?? p.label) : p.label}
                   </button>
                 )
               })}
@@ -276,22 +364,29 @@ export function CropDialog({
             <button
               type="button"
               onClick={handleRotate}
-              title="Rotate (R)"
-              aria-label="Rotate"
+              title={(labels.rotate ?? "Rotate") + " (R)"}
+              aria-label={labels.rotate ?? "Rotate"}
+              disabled={!ready || busy}
               style={{ color: "rgba(255,255,255,0.85)" }}
               className="inline-flex shrink-0 size-9 items-center justify-center rounded-full transition-colors hover:bg-white/10"
             >
               <RotateIcon />
             </button>
-            <button
-              type="button"
-              onClick={handleUseOriginal}
-              disabled={busy}
-              style={{ color: "rgba(255,255,255,0.6)" }}
-              className="hidden shrink-0 rounded-md px-3 py-1.5 text-[11px] transition-colors hover:bg-white/10 disabled:opacity-50 sm:inline-flex"
-            >
-              Use original
-            </button>
+            {(toolbarSlot || !hideOriginal) && (
+              <div className="flex w-full flex-wrap items-center justify-center gap-x-3 gap-y-1 lg:ml-auto lg:w-auto">
+                {toolbarSlot}
+                {!hideOriginal && (
+                  <button
+                    type="button"
+                    onClick={handleUseOriginal}
+                    disabled={busy}
+                    className="shrink-0 rounded-full bg-white/10 px-4 py-2 text-xs font-medium transition-colors hover:bg-white/20 disabled:opacity-50"
+                  >
+                    {labels.original ?? "Use original"}
+                  </button>
+                )}
+              </div>
+            )}
           </footer>
 
           {/* Cropper container sizing — paketin kendi style.css'i çoğu
@@ -303,6 +398,7 @@ export function CropDialog({
               height: 100%;
               width: 100%;
               background: #000;
+              color: #fff;
             }
           `}</style>
         </motion.div>
