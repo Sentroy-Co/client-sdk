@@ -130,6 +130,14 @@ export function UploadButton() {
 
 The dialog returns a `File` (cropped or original), `null` on cancel. Aspect presets, rotate (`R` / `Shift+R`), flip, zoom and a live preview are built in.
 
+**Reusing a selection across images.** Pass `onApplyRegion(region)` to receive
+the crop coordinates, original dimensions, rotation in degrees and mirror flags
+when the user applies a crop. The caller then closes the editor and encodes the
+result. Coordinates are in the rotated bounding box of the browser-oriented
+image. Apply the flips before rotating. Cancel and Use original still call
+`onClose`. You can place a batch toggle in `toolbarSlot`, localize controls via
+`labels`, or set `hideOriginal` when editing a saved image.
+
 ## Env Vault
 
 Manage your env vars in the dashboard at [vault.sentroy.com](https://vault.sentroy.com), bootstrap your deploy with one token, and read values via a typed helper — no rebuild on change.
